@@ -1,6 +1,10 @@
 services:
   heliocontrol:
-    build: .
+    build:
+      context: .
+      args:
+        # empty: the Dockerfile uses `git describe`, like the Makefile
+        VERSION: ${VERSION:-}
     restart: unless-stopped
     ports:
       - "8080:8080"

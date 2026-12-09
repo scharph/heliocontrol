@@ -308,6 +308,8 @@ command recognition `\iHKR Soll_Raum": \i\v`.
 - **Read-only mode is enforced twice:** in the API, and again in the protocol
   client, which refuses any command not on an explicit allowlist of read
   commands before it reaches the network (`internal/protocol/readonly.go`).
+  The one exception is the unframed `CONNECT 19200` line sent when a login gets
+  no answer, like homeControl does: it only wakes a modem and changes nothing.
 - **Writes are checked** against the limits the controller reports. Modes the
   controller only reports are refused (e.g. *main switch*).
 - **Only one connection at a time:** the modem refuses a second session. Don't

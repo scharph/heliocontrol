@@ -5,6 +5,7 @@ package device
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,11 @@ type Client struct {
 	lastTx   atomic.Int64
 	once     sync.Once
 	readOnly atomic.Bool
+	// rxBytes and rxFrames count what arrived on the wire and how much of it
+	// decoded into valid frames; a silent login uses them to tell "nothing came
+	// back" from "something came back that is not a frame" (baud rate, cable).
+	rxBytes  atomic.Int64
+	rxFrames atomic.Int64
 }
 
 // SetReadOnly makes the client refuse every command that could change the
@@ -112,12 +118,16 @@ func (c *Client) readLoop() {
 	for {
 		n, err := c.conn.Read(buf)
 		if n > 0 {
+			c.rxBytes.Add(int64(n))
+			c.log.Debug("rx raw", "bytes", n, "hex", hex.EncodeToString(buf[:n]))
+			bad := dec.BadFrames
 			dec.Write(buf[:n])
 			for {
 				f, ok := dec.Next()
 				if !ok {
 					break
 				}
+				c.rxFrames.Add(1)
 				msg := latin1(f.Payload)
 				c.log.Debug("rx", "msg", msg)
 				select {
@@ -126,6 +136,9 @@ func (c *Client) readLoop() {
 					<-c.rx
 					c.rx <- msg
 				}
+			}
+			if dec.BadFrames > bad {
+				c.log.Warn("discarded frames with bad checksum", "count", dec.BadFrames-bad, "total", dec.BadFrames)
 			}
 		}
 		if err != nil {
@@ -183,7 +196,9 @@ func (c *Client) send(cmd string, raw bool) error {
 		return c.Err()
 	default:
 	}
-	if c.readOnly.Load() && (raw || !protocol.IsReadCommand(cmd)) {
+	// ModemConnect only wakes a modem in front of the controller and changes no
+	// controller state, so it is allowed in read-only mode too.
+	if c.readOnly.Load() && cmd != protocol.ModemConnect && (raw || !protocol.IsReadCommand(cmd)) {
 		return fmt.Errorf("%w: %q", ErrReadOnly, strings.TrimSpace(cmd))
 	}
 	for drained := false; !drained; {
@@ -315,13 +330,31 @@ func (c *Client) requestCounted(ctx context.Context, cmd string, first, gap time
 func (c *Client) Login(ctx context.Context) error {
 	c.txMu.Lock()
 	defer c.txMu.Unlock()
-	_, err := c.exchangePrefix(ctx, protocol.CmdLogin, "~OK", time.Second)
-	if errors.Is(err, ErrTimeout) && !c.readOnly.Load() {
+	_, err := c.exchangePrefix(ctx, protocol.CmdLogin, "~OK", loginTimeout)
+	if errors.Is(err, ErrTimeout) {
+		c.log.Debug("login unanswered, sending modem CONNECT")
 		_, _ = c.exchange(ctx, protocol.ModemConnect, 0, 0, true)
-		_, err = c.exchangePrefix(ctx, protocol.CmdLogin, "~OK", time.Second)
+		_, err = c.exchangePrefix(ctx, protocol.CmdLogin, "~OK", loginTimeout)
 	}
 	if err != nil {
-		return fmt.Errorf("login: %w", err)
+		return fmt.Errorf("login: %w%s", err, c.rxHint())
 	}
 	return nil
+}
+
+// loginTimeout leaves room for VPN round trips; the controller answers ~LIN in
+// about 0.5 s.
+const loginTimeout = 2 * time.Second
+
+// rxHint explains a failed exchange from what the receive loop saw.
+func (c *Client) rxHint() string {
+	b, f := c.rxBytes.Load(), c.rxFrames.Load()
+	switch {
+	case b == 0:
+		return " (no bytes received - the controller is silent: check the serial side of the LAN modem, cable and flow control)"
+	case f == 0:
+		return fmt.Sprintf(" (%d bytes received, none a valid frame - check baud rate/framing; run with -debug to see the raw bytes)", b)
+	default:
+		return ""
+	}
 }

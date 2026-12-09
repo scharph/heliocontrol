@@ -1,6 +1,6 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: all web server sim cli test test-ha run-sim dev clean
+.PHONY: all web server sim cli docker test test-ha run-sim dev clean
 
 all: web server
 
@@ -15,6 +15,10 @@ sim:
 
 cli:
 	go build -o bin/heliocli ./cmd/heliocli
+
+# Docker image with the same version string as `make server`
+docker:
+	docker compose build --build-arg VERSION=$(VERSION)
 
 test:
 	go vet ./...
